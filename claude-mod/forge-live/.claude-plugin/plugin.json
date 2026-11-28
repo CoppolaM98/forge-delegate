@@ -1,0 +1,8 @@
+{
+  "name": "forge-live",
+  "version": "0.1.0",
+  "description": "Live view of forge-delegate runs: a one-line band pinned above the prompt with the delegated agent's reasoning and tool calls, expandable, plus a full-trace pane",
+  "author": { "name": "CoppolaM98" },
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

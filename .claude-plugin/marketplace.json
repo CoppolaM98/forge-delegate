@@ -1,0 +1,16 @@
+{
+  "name": "forge-delegate",
+  "owner": {
+    "name": "CoppolaM98"
+  },
+  "plugins": [
+    {
+      "name": "forge-live",
+      "source": "./claude-mod/forge-live",
+      "description": "Live view of forge-delegate runs in Claude Code: a one-line band pinned above the prompt with the delegated agent's reasoning and tool calls"
+    }
+  ],
+  "metadata": {
+    "description": "forge-delegate companion mods for Claude Code"
+  }
+}

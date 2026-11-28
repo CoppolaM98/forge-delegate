@@ -17,8 +17,53 @@ delegation via [opencode](https://opencode.ai) for real work; direct API calls f
 > - **Fail fast and fall back.** A run stuck on a long or repeated rate-limit retry, or failing at
 >   the provider, stops with the reason instead of hanging or returning an empty result. A pinned
 >   `freellmapi/*` model that fails falls back once to `freellmapi/auto` in the same session.
-> - **Fixes:** inline delegations honour `continue_session`, and `check_delegation` shows a
->   recent-activity trail.
+> - **Fixes:** inline delegations honour `continue_session`, `check_delegation` shows a
+>   recent-activity trail, and `setup` from a git checkout registers `cli.mjs serve` (it left out
+>   `serve`, so the agent started the help text and the connection closed).
+> - **[`forge-live`](claude-mod/forge-live/README.md)**, an optional Claude Code mod: a one-line
+>   band pinned above the prompt showing the delegated agent's live reasoning and tool calls,
+>   collapsed by default (`/forge-live` expands it).
+>
+> See [Install this fork](#install-this-fork). The npm package and `npx -y forge-delegate`
+> install **upstream**, not this fork.
+
+## Install this fork
+
+Steps for a person or an agent installing from this repository. Needs Node.js ≥ 18, git, and
+[opencode](https://opencode.ai) v2 or newer on `PATH`.
+
+1. Clone and install dependencies:
+
+   ```bash
+   git clone https://github.com/CoppolaM98/forge-delegate ~/.local/share/forge-delegate
+   cd ~/.local/share/forge-delegate
+   npm ci
+   ```
+
+2. Register the MCP server and the `delegate-work` skill. For the default model, use
+   `freellmapi/auto` if a [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) gateway is set
+   up as the `freellmapi` provider in `~/.config/opencode/opencode.json` (that also enables
+   `model_status`); otherwise a free opencode model:
+
+   ```bash
+   node cli.mjs setup --targets claude --scope user --model freellmapi/auto
+   # or: node cli.mjs setup --targets claude --scope user --model opencode/deepseek-v4.1-flash-free
+   ```
+
+   A checkout does not update itself: update with `git pull` in that folder.
+
+3. Optional, for Claude Code: install the `forge-live` band. At the prompt of a Claude Code
+   terminal session:
+
+   ```
+   /plugin install forge-live --marketplace CoppolaM98/forge-delegate
+   ```
+
+   Answer `y` to add the marketplace, then choose the user scope. From a shell instead:
+   `claude plugin install forge-live --marketplace CoppolaM98/forge-delegate`.
+
+4. Restart Claude Code (or run `/mcp reconnect forge-delegate`), and check with `/mcp` that
+   `forge-delegate` is connected. A first delegation shows the band above the prompt.
 
 Your main agent (the expensive one) keeps architecture, critical logic, and hard decisions.
 The cheap model grinds through the high-volume, low-risk work (boilerplate, repetitive edits,
@@ -202,6 +247,7 @@ forge-delegate serve      Start the MCP server (used internally)
 forge-delegate config     get | set | path
 forge-delegate status     Show version, update mode, opencode logins, usage
 forge-delegate stats      Show detailed usage statistics
+forge-delegate watch      Follow a delegation's reasoning and tool calls live (this fork)
 ```
 
 `setup` on a published install writes `~/.forge-delegate/launcher.mjs` and registers that path

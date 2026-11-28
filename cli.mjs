@@ -69,7 +69,8 @@ function ensureLauncher() {
 function launchForThisInstall() {
   if (!isPublishedInstall()) {
     const cli = join(here, "cli.mjs");
-    return { command: `node "${cli}"`, array: ["node", cli, "serve"] };
+    // `serve` is needed here too: without it the agent starts the CLI's help, not the server.
+    return { command: `node "${cli}" serve`, array: ["node", cli, "serve"] };
   }
   const launcher = ensureLauncher();
   if (launcher) return { command: `node "${launcher}"`, array: ["node", launcher] };
