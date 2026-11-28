@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline/promises";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { execSync, execFileSync } from "node:child_process";
-import { loadConfig, saveConfig, configPath, detectOpencode, loadOpencodeAuth, listOpencodeModels, installKind, VERSION } from "./lib.mjs";
+import { loadConfig, saveConfig, configPath, detectOpencode, loadOpencodeAuth, listOpencodeModels, installKind, VERSION, RUNS_DIR, describeEvent } from "./lib.mjs";
+import { readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(homedir(), ".forge-delegate");
@@ -403,6 +404,8 @@ Usage:
   forge-delegate config path                  Print config file path
   forge-delegate status                       Show version, update mode, opencode logins, usage
   forge-delegate stats                        Show detailed usage statistics
+  forge-delegate watch [job_id]               Follow a delegation's reasoning and tool calls live
+                                              (no id: follow the newest run, switching to new ones)
 
 Automatic updates (launcher installs) are on by default. Disable with:
   FORGE_AUTO_UPDATE=0
@@ -420,4 +423,80 @@ else if (cmd === "serve") await import("./server.mjs");
 else if (cmd === "config") configCmd(process.argv.slice(3));
 else if (cmd === "status") await status();
 else if (cmd === "stats") stats();
+else if (cmd === "watch") watch(process.argv[3]);
 else help();
+
+// Follow a run's raw event log and print it readably. Without an id, keep
+// following whichever run is newest, so one terminal can stay open across delegations.
+function watch(id) {
+  const newest = () => {
+    if (!existsSync(RUNS_DIR)) return null;
+    const logs = readdirSync(RUNS_DIR)
+      .filter((f) => f.endsWith(".log"))
+      .map((f) => ({ f, t: statSync(join(RUNS_DIR, f)).mtimeMs }))
+      .sort((a, b) => b.t - a.t);
+    return logs[0] ? join(RUNS_DIR, logs[0].f) : null;
+  };
+  let file = id ? join(RUNS_DIR, id.endsWith(".log") ? id : `${id}.log`) : null;
+  if (id && !existsSync(file)) {
+    console.error(`no log for ${id} in ${RUNS_DIR}`);
+    process.exit(1);
+  }
+  let pos = 0;
+  let pending = "";
+  let streaming = false;
+  const ESC = String.fromCharCode(27);
+  const dim = (t) => (process.stdout.isTTY ? `${ESC}[2m${t}${ESC}[0m` : t);
+  if (!id) console.log(dim("Waiting for delegations… (Ctrl+C to stop)"));
+  const tick = () => {
+    if (!id) {
+      const n = newest();
+      if (n && n !== file) {
+        file = n;
+        pos = 0;
+        pending = "";
+        console.log(dim(`\n━━━ ${basename(n)} ━━━`));
+      }
+    }
+    if (!file || !existsSync(file)) return;
+    const size = statSync(file).size;
+    if (size <= pos) return;
+    const fd = openSync(file, "r");
+    const buf = Buffer.alloc(size - pos);
+    readSync(fd, buf, 0, buf.length, pos);
+    closeSync(fd);
+    pos = size;
+    pending += buf.toString("utf8");
+    const lines = pending.split("\n");
+    pending = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith("{")) continue;
+      try {
+        const ev = JSON.parse(line);
+        if (ev.type === "reasoning_delta") {
+          if (!streaming) process.stdout.write(dim("💭 "));
+          streaming = true;
+          process.stdout.write(dim(ev.part.text));
+          continue;
+        }
+        if (ev.type === "reasoning" && streaming) {
+          // Already shown token by token; just end the line.
+          streaming = false;
+          process.stdout.write("\n");
+          continue;
+        }
+        if (ev.type === "reasoning_start" || ev.type === "text_delta") continue;
+        if (streaming && ev.type !== "reasoning_delta") {
+          streaming = false;
+          process.stdout.write("\n");
+        }
+        const d = describeEvent(ev);
+        if (d) console.log(ev.type === "reasoning" ? dim(d) : d);
+        else if (ev.type === "step_finish" && ev.part?.tokens)
+          console.log(dim(`   · step done (${ev.part.tokens.output ?? 0} out, ${ev.part.tokens.reasoning ?? 0} reasoning tokens)`));
+      } catch {}
+    }
+  };
+  tick();
+  setInterval(tick, 400);
+}

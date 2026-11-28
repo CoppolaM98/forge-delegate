@@ -58,9 +58,10 @@ you trust the rest.
    instance, name the files.
 2. Call `delegate` with a task that names paths. **Never paste file contents into
    the task**; the agent reads them itself. That is the whole point.
-3. Omit `model`, `directory`, and `agent` — the configured defaults are already a
-   cheap or free tier. Do not raise `model` to a premium tier; if the task is too
-   big for the default, split it into smaller delegations.
+3. Omit `directory` and `agent`. For `model`, omitting it lets the gateway's router
+   choose. When the model matters (a long or hard task, a retry after a failure or an
+   empty result), call `model_status` first and pass a ready `freellmapi/<id>`; never
+   an exhausted one. If even the best ready model is too small, split the task.
 4. Review the result. Run the tests or the build yourself.
 
 ```

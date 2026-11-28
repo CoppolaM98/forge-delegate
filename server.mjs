@@ -13,11 +13,15 @@ import {
   runOne,
   opencodeArgs,
   parseEvents,
+  describeEvent,
+  activityTrail,
+  RUNS_DIR,
   sessionUsage,
   pickVariant,
   detectOpencode,
   listAuthDirectProviders,
   listLocalProviders,
+  freellmapiStatus,
   loadConfig,
   saveConfig,
   configPath,
@@ -27,7 +31,6 @@ import {
 } from "./lib.mjs";
 
 const execFileAsync = promisify(execFile);
-const RUNS_DIR = join(homedir(), ".forge-delegate", "runs");
 const here = dirname(fileURLToPath(import.meta.url));
 const INSTALL_KIND = installKind();
 const INSTALL_LABEL =
@@ -91,10 +94,11 @@ Routing:
 - Parallel fan-out -> several delegate calls with background:true.
 - Follow-up in the same area -> pass the previous session id as continue_session.
 - A second opinion from a different model, or the user asks for one -> ask_model. Answer ordinary syntax and API questions yourself.
-- Omit model/directory/agent: the configured defaults are already correct (get_delegate_config to see them, set_delegate_config to change them — never reinstall).
+- Model: the default (freellmapi/auto) lets the gateway's router choose. When the model matters (long or hard task, a retry after a failure or an empty result), call model_status and pass a ready \`freellmapi/<id>\` yourself; never pick an exhausted one.
+- Omit directory/agent: the configured defaults are already correct (get_delegate_config to see them, set_delegate_config to change them — never reinstall).
 - Never paste file contents into a task. Name the paths; the agent reads them itself.
 
-Cost: the configured default model is already a cheap or free tier — just use it. Do not override \`model\` upward to a premium or flagship tier; if a task looks too big for the default, split it into smaller delegations instead.
+Cost: every freellmapi model is a free tier. Do not pick a paid or premium provider model; if a task looks too big even for the best ready model, split it into smaller delegations instead.
 `;
 
 const server = new McpServer(
@@ -199,6 +203,55 @@ server.tool(
 );
 
 server.tool(
+  "model_status",
+  "What the FreeLLMAPI gateway can run right now: each model's state (ready, or exhausted for today), context size, the upstream providers' health, and the remaining daily quota where providers report it. Call it before a delegation whose model matters (a long or hard task, or after a failure), then pass `model: \"freellmapi/<id>\"` to delegate; `freellmapi/auto` lets the gateway's router choose. Cheap: no model is called.",
+  {},
+  async () =>
+    withUsage("model_status", "-", async () => {
+      const s = await freellmapiStatus();
+      if (!s) return "No `freellmapi` provider in opencode.json; model_status covers only the FreeLLMAPI gateway.";
+      let declared = new Set();
+      try {
+        const cfg = JSON.parse(readFileSync(join(homedir(), ".config/opencode/opencode.json"), "utf8"));
+        declared = new Set(Object.keys(cfg.provider?.freellmapi?.models ?? {}));
+      } catch {}
+      const k = (n) => (n == null ? "?" : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+      const avail = s.models.filter((m) => m.available);
+      const runnable = avail.filter((m) => !declared.size || declared.has(m.id));
+      const routers = runnable.filter((m) => !m.execution_status).map((m) => m.id);
+      const ready = runnable.filter((m) => m.execution_status === "ready");
+      const exhausted = runnable.filter((m) => m.execution_status === "exhausted").map((m) => m.id);
+      const lines = [
+        `Ready (${ready.length}) — id · context:`,
+        "  " + ready.map((m) => `${m.id}·${k(m.context_length)}`).join("  "),
+        `Exhausted for today (${exhausted.length}): ${exhausted.join(", ") || "none"}`,
+        `Router slots (gateway picks): ${routers.join(", ")}`,
+      ];
+      const skipped = avail.length - runnable.length;
+      if (skipped) lines.push(`(${skipped} more available upstream but not declared in opencode.json, so not runnable here)`);
+      if (s.providers?.providers) {
+        const bad = s.providers.providers.filter((p) => p.status !== "healthy");
+        lines.push(
+          `Providers: ${s.providers.providers.length - bad.length} healthy` +
+            (bad.length ? `; ${bad.map((p) => `${p.platform} ${p.status}${p.resume_at ? ` until ${p.resume_at.slice(11, 16)}Z` : ""}`).join(", ")}` : "")
+        );
+      }
+      for (const p of s.forecast?.pools ?? []) {
+        lines.push(
+          `Quota ${p.pool}: ${p.remaining ?? "?"}/${p.limit ?? "?"} left (${p.remaining_pct ?? "?"}%)` +
+            (p.low_balance ? " LOW" : "") +
+            (p.seconds_until_reset != null ? `, resets in ${Math.round(p.seconds_until_reset / 60)} min` : "")
+        );
+      }
+      lines.push(
+        "Guide: prefer a ready model with a big context for repo-wide tasks (gemini-*-flash, glm-5.3-flash, nemotron-3-ultra-550b); " +
+          "a strong coder for edits (gpt-oss-120b, qwen3.8-27b, nemotron-3-super-120b); never an exhausted one. \"ready\" means not used up for today: per-minute limits can still hit, and then delegate fails fast saying so — pick another."
+      );
+      return lines.join("\n");
+    })
+);
+
+server.tool(
   "ask_model",
   "Get a second opinion from a different model — on a design, an approach, or a tricky snippet — or ask one when the user requests it. Sends a one-shot prompt over a direct API call and returns the raw response. The model has no file access and cannot take actions; for anything touching files use delegate. Don't use it for syntax or API details you already know: a cheap model is usually less reliable than you on those. Omit model to use the configured default.",
   {
@@ -217,9 +270,9 @@ server.tool(
 
 server.tool(
   "delegate",
-  "Hand a coding task to another AI model running as a full agent via local opencode: it reads the project, explores, and writes the code in its own tool loop, none of which enters your context. Use it instead of writing the code yourself for: tests for code that already exists; a mechanical refactor (rename, signature change, import rewrite, API migration); lint/type/build errors (paste the error output); boilerplate or scaffolding (CRUD endpoints, config, schemas, adapters, fixtures); a port between languages or frameworks; the same edit repeated across 3 or more files; reading a large file or directory to answer one narrow question; the survey half of an audit. Runs inline by default and returns when done; Claude Code backgrounds calls past 2 minutes, other hosts wait. Pass background:true to get a job id at once, then poll check_delegation. Pass continue_session (returned by a previous delegation) to keep the same agent session instead of re-exploring. Name file paths in task; never paste their contents. model/directory/agent/autoApprove default from config — omit them. Review what comes back before reporting it done.",
+  "Hand a coding task to another AI model running as a full agent via local opencode: it reads the project, explores, and writes the code in its own tool loop, none of which enters your context. Use it instead of writing the code yourself for: tests for code that already exists; a mechanical refactor (rename, signature change, import rewrite, API migration); lint/type/build errors (paste the error output); boilerplate or scaffolding (CRUD endpoints, config, schemas, adapters, fixtures); a port between languages or frameworks; the same edit repeated across 3 or more files; reading a large file or directory to answer one narrow question; the survey half of an audit. Runs inline by default and returns when done; Claude Code backgrounds calls past 2 minutes, other hosts wait. Pass background:true to get a job id at once, then poll check_delegation. Pass continue_session (returned by a previous delegation) to keep the same agent session instead of re-exploring. Name file paths in task; never paste their contents. directory/agent/autoApprove default from config — omit them; model too, unless you chose one with model_status. Review what comes back before reporting it done.",
   {
-    model: z.string().optional().describe("provider/model, e.g. opencode/deepseek-v4.1-flash-free. Omit to use the configured default; don't raise it to a premium tier — split the task instead"),
+    model: z.string().optional().describe("provider/model, e.g. freellmapi/gpt-oss-120b. Omit to let the configured default (the gateway's router) choose; to choose yourself, call model_status first and pick a ready model"),
     task: z.string().describe("Self-contained instructions: the goal, the file paths to read or change, constraints, and how to check the result (e.g. which tests to run). The agent has not seen this conversation"),
     files: z.array(z.string()).optional().describe("Paths to attach to the agent's prompt (inline only; ignored with background:true). Rarely needed: the agent reads paths named in task itself"),
     background: z.boolean().optional().describe("Run detached and return a job id immediately; poll check_delegation (default false)"),
@@ -229,7 +282,7 @@ server.tool(
     autoApprove: z.boolean().optional().describe("Let the agent edit files and run commands without asking (defaults to config autoApprove, true). When false nobody is there to approve, so actions that need approval can stall or be refused"),
     profile: z.string().optional().describe("Named preset from config profiles (see get_delegate_config) that sets model, agent, variant, directory and autoApprove together"),
   },
-  async ({ model, task, files, background, continue_session, directory, agent, autoApprove, profile }) => {
+  async ({ model, task, files, background, continue_session, directory, agent, autoApprove, profile }, extra) => {
     const r = resolveConfig({ model, directory, agent, autoApprove, profile });
     if (!r.model) return { content: [{ type: "text", text: "ERROR: no model specified and no defaultModel configured. Call set_delegate_config or pass model." }], isError: true };
     if (background) {
@@ -245,15 +298,59 @@ server.tool(
       });
     }
     return withUsage("delegate", r.model, async () => {
-      const res = await opencodeRun(r.model, task, {
+      // Relay the agent's reasoning and tool calls as MCP progress messages, so the
+      // host can show them live (they go to the UI, not into the caller's context).
+      const progressToken = extra?._meta?.progressToken;
+      let step = 0;
+      let thought = "";
+      let lastSent = 0;
+      const send = (message) =>
+        extra
+          .sendNotification({ method: "notifications/progress", params: { progressToken, progress: ++step, message } })
+          .catch(() => {});
+      const onEvent = (ev) => {
+        if (progressToken === undefined) return;
+        if (ev.type === "reasoning_start") thought = "";
+        if (ev.type === "reasoning_delta") {
+          thought += ev.part.text;
+          // Live thought, throttled: the host shows one line, so send its tail.
+          if (Date.now() - lastSent < 500) return;
+          lastSent = Date.now();
+          return send(`💭 …${thought.replace(/\s+/g, " ").slice(-300)}`);
+        }
+        const message = describeEvent(ev, 400);
+        if (!message) return;
+        if (ev.type === "reasoning") thought = "";
+        send(message);
+      };
+      const runOpts = {
+        onEvent,
         files,
+        sessionId: continue_session,
         directory: r.directory,
         agent: r.agent,
         autoApprove: r.autoApprove,
         timeoutMs: r.timeoutMs,
-      });
+      };
+      let res;
+      let note = "";
+      try {
+        res = await opencodeRun(r.model, task, runOpts);
+      } catch (e) {
+        // A model Claude pinned has only its own routes; when they are limited or
+        // gone, fall back once to the gateway's router, continuing the same
+        // session so work already done is not repeated.
+        const pinned = r.model.startsWith("freellmapi/") && r.model !== FALLBACK_MODEL;
+        if (!pinned || !e.isProviderFailure) throw e;
+        note = `[${r.model} failed (${e.message.split(" Pick another")[0]}); retried with ${FALLBACK_MODEL}]\n\n`;
+        res = await opencodeRun(FALLBACK_MODEL, e.sessionId ? "Continue the task." : task, {
+          ...runOpts,
+          sessionId: e.sessionId ?? continue_session,
+          logPath: e.logPath,
+        });
+      }
       return {
-        text: `${res.text || "(no summary — agent may have only edited files)"}${sessionFooter(res.sessionId, res.tokens, res.cost)} — pass session id as continue_session to follow up`,
+        text: `${note}${res.text || "(no summary — agent may have only edited files)"}${sessionFooter(res.sessionId, res.tokens, res.cost)} — pass session id as continue_session to follow up`,
         tokens: res.tokens,
         cost: res.cost,
       };
@@ -285,7 +382,10 @@ server.tool(
       } catch {}
       const log = existsSync(meta.logPath) ? readFileSync(meta.logPath, "utf8") : "";
       const parsed = parseEvents(log);
-      const tail = parsed.text || "(agent still thinking, no text output yet)";
+      const trail = activityTrail(log);
+      const tail =
+        (trail.length ? `Recent activity:\n${trail.join("\n")}\n\n` : "") +
+        (parsed.text || "(agent still thinking, no text output yet)");
       const parts = parsed.sessionId ? [`session: ${parsed.sessionId}`] : [];
       if (!running && parsed.sessionId) {
         const u = (await sessionUsage(parsed.sessionId, meta.started)) ?? { tokens: parsed.tokens, cost: null };
@@ -347,5 +447,12 @@ server.tool(
   }
 );
 
+// Where a failed pinned freellmapi model falls back to (see delegate).
+const FALLBACK_MODEL = "freellmapi/auto";
+
 const transport = new StdioServerTransport();
+// The private live server and its event stream would keep this process alive
+// after the host disconnects; exiting also stops that server (see lib.mjs).
+transport.onclose = () => process.exit(0);
+process.stdin.on("end", () => process.exit(0));
 await server.connect(transport);

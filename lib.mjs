@@ -3,6 +3,8 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { createServer as createNetServer } from "node:net";
+import { randomBytes } from "node:crypto";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const herePosix = here.replace(/\\/g, "/");
@@ -15,6 +17,10 @@ export function installKind() {
   if (herePosix.includes("/.npm/_npx/") || herePosix.includes("node_modules/forge-delegate")) return "package";
   return "checkout";
 }
+
+// Every delegation (inline and background) writes its raw event stream here, so
+// `forge-delegate watch` can follow a run's reasoning live.
+export const RUNS_DIR = join(homedir(), ".forge-delegate", "runs");
 
 export const OPENCODE_TIMEOUT = Number(process.env.FORGE_OPENCODE_TIMEOUT ?? 900_000);
 
@@ -179,8 +185,10 @@ export function resolveConfig(overrides = {}) {
 // and the reasoning variant inline as `provider/model#variant` (there is no
 // `--variant`). Passing the old flags makes `run` print its help and exit 0 —
 // a silent no-op, so do not reintroduce them.
-export function opencodeArgs(model, prompt, { files, sessionId, variant, agent, autoApprove } = {}) {
-  const args = ["run", "--format", "json"];
+export function opencodeArgs(model, prompt, { files, sessionId, variant, agent, autoApprove, server } = {}) {
+  // --thinking makes the JSON stream include "reasoning" events.
+  const args = ["run", "--format", "json", "--thinking"];
+  if (server) args.push("--server", server);
   if (autoApprove) args.push("--auto");
   if (sessionId) args.push("-s", sessionId);
   if (agent) args.push("--agent", agent);
@@ -217,10 +225,46 @@ function sumTokens(t) {
   return (t.input ?? 0) + (t.output ?? 0) + (t.reasoning ?? 0) + (t.cache?.read ?? 0) + (t.cache?.write ?? 0);
 }
 
+// One-line human summary of a stream event, or null for bookkeeping events.
+// `max` truncates long reasoning/text (0 = no limit).
+export function describeEvent(ev, max = 0) {
+  const clip = (t) => {
+    t = String(t ?? "").trim();
+    return max && t.length > max ? t.slice(0, max - 1) + "…" : t;
+  };
+  if (ev.type === "reasoning" && ev.part?.text?.trim()) return `💭 ${clip(ev.part.text)}`;
+  if (ev.type === "text" && ev.part?.text?.trim()) return `💬 ${clip(ev.part.text)}`;
+  if (ev.type === "tool_use" && ev.part?.tool) {
+    const i = ev.part.state?.input ?? {};
+    const arg = i.command ?? i.filePath ?? i.path ?? i.pattern ?? i.url ?? i.description ?? "";
+    const failed = ev.part.state?.status === "error" ? " ✗" : "";
+    return `🔧 ${ev.part.tool}${arg ? " " + clip(String(arg).split("\n")[0]) : ""}${failed}`;
+  }
+  if (ev.type === "fallback") return `↻ fell back to ${ev.model}`;
+  if (ev.type === "retry") return `⚠ retry ${ev.attempt ?? ""}: ${clip(String(ev.error?.message ?? "provider error").split(". ")[0])}`;
+  if (ev.type === "error") return `⚠ ${clip(ev.error?.data?.message ?? ev.error?.message ?? JSON.stringify(ev.error ?? ev))}`;
+  return null;
+}
+
+// The last `n` described events of a raw log, as a compact activity trail.
+export function activityTrail(stdout, n = 12, max = 200) {
+  const lines = [];
+  for (const line of stdout.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    try {
+      const d = describeEvent(JSON.parse(line), max);
+      if (d) lines.push(d);
+    } catch {}
+  }
+  return lines.slice(-n);
+}
+
 export function parseEvents(stdout) {
   let text = "";
   let sessionId = null;
   let tokens = 0;
+  let error = null;
+  let retried = null; // a run that ends on a retry with no answer failed too
   for (const line of stdout.split("\n")) {
     if (!line.startsWith("{")) continue;
     try {
@@ -229,9 +273,11 @@ export function parseEvents(stdout) {
       if (ev.type === "text" && ev.part?.text) text += (text ? "\n" : "") + ev.part.text;
       if (ev.type === "step_finish" && ev.part?.tokens)
         tokens += sumTokens(ev.part.tokens);
+      if (ev.type === "error") error = String(ev.error?.data?.message ?? ev.error?.message ?? "provider error");
+      if (ev.type === "retry") retried = String(ev.error?.message ?? "rate limited");
     } catch {}
   }
-  return { text: text.trim(), sessionId, tokens };
+  return { text: text.trim(), sessionId, tokens, error: error ?? (text.trim() ? null : retried) };
 }
 
 // The run's JSON stream only reports steps that end in a tool call, so the final
@@ -254,6 +300,150 @@ export async function sessionUsage(sessionId, since = 0) {
   }
 }
 
+// ── Private live server ──────────────────────────────────────────────────────
+// `opencode run --format json` reports a reasoning part only once it is whole.
+// The server's event stream (/api/event) carries it token by token, so inline
+// runs are pointed at a private `opencode serve` whose password this process
+// makes up itself (never the shared service's stored one). Its deltas are turned
+// into `reasoning_delta` / `text_delta` lines in the run's log. Set FORGE_LIVE=0
+// to turn it off; any failure falls back to the shared service silently.
+let liveServer = null;
+
+function freePort() {
+  return new Promise((res, rej) => {
+    const s = createNetServer();
+    s.once("error", rej);
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => res(port));
+    });
+  });
+}
+
+// Maps a server event to a log line, or null to drop it.
+function liveLine(ev) {
+  const d = ev.data ?? {};
+  const text = d.delta ?? d.text ?? d.content ?? "";
+  if (ev.type === "session.reasoning.delta" && text) return { type: "reasoning_delta", sessionID: d.sessionID, part: { text } };
+  if (ev.type === "session.text.delta" && text) return { type: "text_delta", sessionID: d.sessionID, part: { text } };
+  if (ev.type === "session.reasoning.started") return { type: "reasoning_start", sessionID: d.sessionID };
+  return null;
+}
+
+async function startLiveServer() {
+  const password = randomBytes(24).toString("base64url");
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const child = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+    env: { ...process.env, OPENCODE_SERVER_PASSWORD: password },
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  const kill = () => {
+    try {
+      child.kill();
+    } catch {}
+  };
+  process.once("exit", kill);
+  const auth = { Authorization: "Basic " + Buffer.from(`opencode:${password}`).toString("base64") };
+  const listeners = new Map(); // sessionID -> fn
+  const backlog = new Map(); // sessionID -> recent lines seen before anyone subscribed
+  let res = null;
+  for (let i = 0; i < 60 && !res; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    try {
+      const r = await fetch(`${url}/api/event`, { headers: auth });
+      if (r.ok) res = r;
+    } catch {}
+  }
+  if (!res) {
+    kill();
+    return null;
+  }
+  const server = {
+    url,
+    password,
+    // Killing `opencode run` leaves the session executing on the server (a
+    // rate-limit retry keeps waiting there); interrupt it so it can be continued.
+    async interrupt(sessionID) {
+      try {
+        const r = await fetch(`${url}/api/session/${encodeURIComponent(sessionID)}/interrupt`, {
+          method: "POST",
+          headers: auth,
+          signal: AbortSignal.timeout(5000),
+        });
+        return r.ok;
+      } catch {
+        return false;
+      }
+    },
+    subscribe(sessionID, fn) {
+      listeners.set(sessionID, fn);
+      for (const line of backlog.get(sessionID) ?? []) fn(line);
+      backlog.delete(sessionID);
+      return () => listeners.delete(sessionID);
+    },
+  };
+  (async () => {
+    const dec = new TextDecoder();
+    let buf = "";
+    try {
+      for await (const chunk of res.body) {
+        buf += dec.decode(chunk, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          const data = block
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => l.slice(5).trimStart())
+            .join("\n");
+          if (!data) continue;
+          let line;
+          try {
+            line = liveLine(JSON.parse(data));
+          } catch {
+            continue;
+          }
+          if (!line?.sessionID) continue;
+          const fn = listeners.get(line.sessionID);
+          if (fn) fn(line);
+          else {
+            const list = backlog.get(line.sessionID) ?? [];
+            list.push(line);
+            backlog.set(line.sessionID, list.slice(-500));
+            if (backlog.size > 20) backlog.delete(backlog.keys().next().value);
+          }
+        }
+      }
+    } catch {}
+    // Stream gone: drop the server so the next run starts a fresh one.
+    if (liveServer?.server === server) liveServer = null;
+    kill();
+  })();
+  child.once("exit", () => {
+    if (liveServer?.server === server) liveServer = null;
+  });
+  return server;
+}
+
+export async function ensureLiveServer() {
+  if (process.env.FORGE_LIVE === "0") return null;
+  if (!liveServer) {
+    const entry = { server: null, ready: null };
+    entry.ready = startLiveServer()
+      .catch(() => null)
+      .then((s) => {
+        entry.server = s;
+        if (!s && liveServer === entry) liveServer = null;
+        return s;
+      });
+    liveServer = entry;
+  }
+  return liveServer.ready;
+}
+
 export async function opencodeRun(model, prompt, opts = {}) {
   await requireOpencodeV2();
   const started = Date.now();
@@ -263,20 +453,89 @@ export async function opencodeRun(model, prompt, opts = {}) {
   // opencode v2 picks the project from the PWD environment variable, not from the
   // child's cwd — so a delegation with `directory` set would otherwise run against
   // the server's directory while looking like it honoured the option.
-  const env = opts.directory ? { ...process.env, PWD: opts.directory } : process.env;
+  const env = opts.directory ? { ...process.env, PWD: opts.directory } : { ...process.env };
+  // Inline runs go through forge-delegate's private server when it is up, so
+  // reasoning and text stream token by token; otherwise the shared service.
+  const live = await ensureLiveServer();
+  if (live) env.OPENCODE_PASSWORD = env.OPENCODE_SERVER_PASSWORD = live.password;
+  mkdirSync(RUNS_DIR, { recursive: true });
+  // A fallback run passes the failed run's logPath, so a viewer sees one stream.
+  const logPath =
+    opts.logPath ?? join(RUNS_DIR, `inline_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.log`);
   const stdout = await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn("opencode", opencodeArgs(model, prompt, { ...opts, variant }), {
+    const child = spawn("opencode", opencodeArgs(model, prompt, { ...opts, variant, server: live?.url }), {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     });
     let out = "";
     let errOut = "";
+    let pending = "";
+    let unsubscribe = null;
+    let failing = false; // set once a fast-fail starts, so the exit handler does not resolve
+    // Whole lines only, so stream lines and live delta lines never interleave mid-line.
+    const emit = (ev) => {
+      try {
+        appendFileSync(logPath, JSON.stringify(ev) + "\n");
+      } catch {}
+      try {
+        opts.onEvent?.(ev);
+      } catch {}
+    };
+    // First line names the task, so a viewer (the forge-live mod) can tell this
+    // run's log from another session's running at the same time.
+    try {
+      const head = opts.logPath
+        ? { type: "fallback", model, started }
+        : { type: "forge_meta", task: String(prompt).slice(0, 300), started };
+      appendFileSync(logPath, JSON.stringify(head) + "\n");
+      if (opts.logPath) opts.onEvent?.(head);
+    } catch {}
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       rejectPromise(new Error(`opencode timed out after ${timeoutMs / 1000}s`));
     }, timeoutMs);
-    child.stdout.on("data", (d) => (out += d));
+    child.stdout.on("data", (d) => {
+      out += d;
+      pending += d;
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("{")) continue;
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!unsubscribe && live && ev.sessionID) unsubscribe = live.subscribe(ev.sessionID, emit);
+        emit(ev);
+        // A rate-limit retry scheduled minutes away would leave the call hanging
+        // silently: fail now, with the reason, so the caller can pick another model.
+        if (ev.type === "retry" && ev.nextRetryAt && ev.nextRetryAt - Date.now() > 60_000) {
+          clearTimeout(timer);
+          failing = true;
+          child.kill("SIGKILL");
+          const why = String(ev.error?.message ?? "rate limited").split(". Add more")[0];
+          const err = new Error(
+            `${model} is rate-limited (${why}; next retry in ${Math.round((ev.nextRetryAt - Date.now()) / 60000)} min). ` +
+              "Pick another ready model with model_status, or use freellmapi/auto. Any files the agent already changed stay changed."
+          );
+          err.isProviderFailure = true;
+          err.logPath = logPath;
+          // Only a session stopped on the server can be continued; otherwise a
+          // follow-up message would queue behind the waiting retry.
+          const stop = live && ev.sessionID ? live.interrupt(ev.sessionID) : Promise.resolve(false);
+          stop.then((ok) => {
+            err.sessionId = ok ? ev.sessionID : null;
+            rejectPromise(err);
+          });
+          return;
+        }
+      }
+    });
+    child.on("exit", () => unsubscribe?.());
     child.stderr.on("data", (d) => (errOut += d));
     child.on("error", (e) => {
       clearTimeout(timer);
@@ -284,11 +543,24 @@ export async function opencodeRun(model, prompt, opts = {}) {
     });
     child.on("exit", (code) => {
       clearTimeout(timer);
+      if (failing) return;
       if (code === 0 || out.trim()) resolvePromise(out);
       else rejectPromise(new Error(`opencode exited ${code}: ${errOut.slice(-500) || "no output"}`));
     });
   });
-  const { text, sessionId, tokens } = parseEvents(stdout);
+  const { text, sessionId, tokens, error } = parseEvents(stdout);
+  // A provider error with no answer is a failure, not an empty success.
+  if (error && !text) {
+    const err = new Error(
+      `${model} failed: ${error.split(". The catalog")[0]}. ` +
+        "Pick another ready model with model_status, or use freellmapi/auto." +
+        (sessionId ? ` (session ${sessionId})` : "")
+    );
+    err.isProviderFailure = true;
+    err.logPath = logPath;
+    err.sessionId = sessionId;
+    throw err;
+  }
   const usage = sessionId ? await sessionUsage(sessionId, started) : null;
   return {
     text: text || "(no output)",
@@ -346,6 +618,46 @@ function loadOpencodeConfigProviders() {
   } catch {
     return {};
   }
+}
+
+// opencode.json values may be `{file:path}` or `{env:NAME}` references; resolve
+// them the way opencode does, so a key kept in a file is usable here too.
+function resolveConfigValue(v) {
+  if (typeof v !== "string") return v;
+  const file = v.match(/^\{file:(.+)\}$/);
+  if (file) {
+    try {
+      return readFileSync(file[1].replace(/^~(?=[\\/])/, homedir()), "utf8").trim();
+    } catch {
+      return undefined;
+    }
+  }
+  const env = v.match(/^\{env:(.+)\}$/);
+  return env ? process.env[env[1]] : v;
+}
+
+// Models, provider health and remaining daily quota from a FreeLLMAPI gateway
+// configured in opencode.json (provider "freellmapi"), so the caller can pick a
+// model knowingly instead of leaving it to the gateway's router.
+export async function freellmapiStatus() {
+  const p = loadOpencodeConfigProviders().freellmapi;
+  if (!p) return null;
+  const key = resolveConfigValue(p.apiKey);
+  const base = p.baseUrl.replace(/\/v1$/, "") + "/v1";
+  const get = async (path) => {
+    const res = await fetch(`${base}${path}`, {
+      headers: key ? { Authorization: `Bearer ${key}` } : {},
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
+    return res.json();
+  };
+  const [models, providers, forecast] = await Promise.all([
+    get("/models"),
+    get("/providers").catch(() => null),
+    get("/quota-forecast").catch(() => null),
+  ]);
+  return { models: models?.data ?? [], providers, forecast };
 }
 
 async function ollamaModels() {
