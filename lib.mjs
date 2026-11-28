@@ -1,6 +1,6 @@
-import { execFile, spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { execFile, spawn, execFileSync } from "node:child_process";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createServer as createNetServer } from "node:net";
@@ -143,6 +143,7 @@ export function defaultConfig() {
     timeoutMs: Number(process.env.FORGE_OPENCODE_TIMEOUT ?? 900_000),
     defaultDirectory: null,
     profiles: {},
+    reportStyle: "End with a final report of at most 15 lines: files changed, tests added, checks run and their result, open points.",
   };
 }
 
@@ -178,6 +179,7 @@ export function resolveConfig(overrides = {}) {
     autoApprove: o.autoApprove ?? cfg.autoApprove,
     timeoutMs: o.timeoutMs ?? cfg.timeoutMs,
     directory: o.directory ?? cfg.defaultDirectory ?? null,
+    reportStyle: o.reportStyle ?? cfg.reportStyle ?? null,
   };
 }
 
@@ -225,6 +227,13 @@ function sumTokens(t) {
   return (t.input ?? 0) + (t.output ?? 0) + (t.reasoning ?? 0) + (t.cache?.read ?? 0) + (t.cache?.write ?? 0);
 }
 
+// Split tokens into fresh (input+output+reasoning) and cached (cache.read+cache.write).
+export function splitTokens(t) {
+  const fresh = (t.input ?? 0) + (t.output ?? 0) + (t.reasoning ?? 0);
+  const cached = (t.cache?.read ?? 0) + (t.cache?.write ?? 0);
+  return { fresh, cached };
+}
+
 // One-line human summary of a stream event, or null for bookkeeping events.
 // `max` truncates long reasoning/text (0 = no limit).
 export function describeEvent(ev, max = 0) {
@@ -262,22 +271,40 @@ export function activityTrail(stdout, n = 12, max = 200) {
 export function parseEvents(stdout) {
   let text = "";
   let sessionId = null;
-  let tokens = 0;
+  let fresh = 0;
+  let cached = 0;
   let error = null;
   let retried = null; // a run that ends on a retry with no answer failed too
+  const textParts = [];
+  let lastToolUseIdx = -1;
   for (const line of stdout.split("\n")) {
     if (!line.startsWith("{")) continue;
     try {
       const ev = JSON.parse(line);
       if (!sessionId && ev.sessionID) sessionId = ev.sessionID;
-      if (ev.type === "text" && ev.part?.text) text += (text ? "\n" : "") + ev.part.text;
-      if (ev.type === "step_finish" && ev.part?.tokens)
-        tokens += sumTokens(ev.part.tokens);
+      if (ev.type === "text" && ev.part?.text) {
+        textParts.push(ev.part.text);
+        text += (text ? "\n" : "") + ev.part.text;
+      }
+      if (ev.type === "tool_use") {
+        lastToolUseIdx = textParts.length - 1;
+      }
+      if (ev.type === "step_finish" && ev.part?.tokens) {
+        const { fresh: f, cached: c } = splitTokens(ev.part.tokens);
+        fresh += f;
+        cached += c;
+      }
       if (ev.type === "error") error = String(ev.error?.data?.message ?? ev.error?.message ?? "provider error");
       if (ev.type === "retry") retried = String(ev.error?.message ?? "rate limited");
     } catch {}
   }
-  return { text: text.trim(), sessionId, tokens, error: error ?? (text.trim() ? null : retried) };
+  // final = text after last tool_use, or all text if no tool_use
+  const final = (lastToolUseIdx >= 0 && lastToolUseIdx + 1 < textParts.length
+    ? textParts.slice(lastToolUseIdx + 1).join("\n")
+    : text
+  ).trim();
+  const tokens = fresh + cached;
+  return { text: text.trim(), final, sessionId, tokens, fresh, cached, error: error ?? (text.trim() ? null : retried) };
 }
 
 // The run's JSON stream only reports steps that end in a tool call, so the final
@@ -287,14 +314,19 @@ export function parseEvents(stdout) {
 export async function sessionUsage(sessionId, since = 0) {
   try {
     const out = await execFileText("opencode", ["session", "export", sessionId], { maxBuffer: 256 * 1024 * 1024 });
-    let tokens = 0;
+    let fresh = 0;
+    let cached = 0;
     let cost = 0;
     for (const m of JSON.parse(out).messages ?? []) {
       if (m.type !== "assistant" || (m.time?.created ?? 0) < since) continue;
-      if (m.tokens) tokens += sumTokens(m.tokens);
+      if (m.tokens) {
+        const { fresh: f, cached: c } = splitTokens(m.tokens);
+        fresh += f;
+        cached += c;
+      }
       cost += m.cost ?? 0;
     }
-    return { tokens, cost };
+    return { tokens: fresh + cached, fresh, cached, cost };
   } catch {
     return null;
   }
@@ -718,6 +750,78 @@ export async function runAuthDirect(model, prompt) {
     throw new Error(`provider '${prov}' is not OpenAI-compatible for direct calls — use 'opencode:${prov}/${id}' instead`);
   const text = await callDirect(info.api, id, [{ role: "user", content: prompt }], auth[prov].key);
   return { text, tokens: null, backend: `opencode-auth:${prov}` };
+}
+
+// changedSince: given two Maps of repoPath -> Set<porcelainLine>, return sorted array
+// of "repoPath: porcelainLine" for lines in after but not in before.
+export function changedSince(before, after) {
+  const result = [];
+  for (const [repoPath, afterLines] of after) {
+    const beforeLines = before.get(repoPath) ?? new Set();
+    for (const line of afterLines) {
+      if (!beforeLines.has(line)) {
+        result.push(`${repoPath}: ${line}`);
+      }
+    }
+  }
+  return result.sort();
+}
+
+// gitSnapshot: find git repos at dir and below up to depth 3, run git status --porcelain in each.
+// Returns Map<repoPath relative to dir, Set<porcelainLine>>. Keys use "/" separators.
+// Errors ignored -> empty set. Returns empty Map when nothing found.
+export function gitSnapshot(dir) {
+  const result = new Map();
+  const visited = new Set();
+
+  function scan(currentDir, depth) {
+    if (depth > 3) return;
+    const realCurrentDir = resolve(currentDir);
+    if (visited.has(realCurrentDir)) return;
+    visited.add(realCurrentDir);
+
+    // Check if this is a git repo
+    const gitDir = join(currentDir, ".git");
+    let isRepo = false;
+    try {
+      const st = statSync(gitDir);
+      isRepo = st.isDirectory() || st.isFile(); // file for worktrees/submodules
+    } catch {}
+
+    if (isRepo) {
+      const rel = relative(dir, currentDir);
+      const key = rel === "" ? "." : rel.replace(/\\/g, "/");
+      let lines = new Set();
+      try {
+        const out = execFileSync("git", ["status", "--porcelain"], {
+          cwd: currentDir,
+          timeout: 20_000,
+          maxBuffer: 1024 * 1024,
+          encoding: "utf8",
+        });
+        for (const line of out.split("\n")) {
+          const trimmed = line.trim();
+          if (trimmed) lines.add(trimmed);
+        }
+      } catch {}
+      result.set(key, lines);
+    }
+
+    // Recurse into subdirectories
+    if (depth < 3) {
+      try {
+        for (const entry of readdirSync(currentDir)) {
+          if (entry === "node_modules" || entry.startsWith(".")) continue;
+          const full = join(currentDir, entry);
+          const st = statSync(full);
+          if (st.isDirectory()) scan(full, depth + 1);
+        }
+      } catch {}
+    }
+  }
+
+  scan(dir, 0);
+  return result;
 }
 
 export async function runOne(model, prompt) {

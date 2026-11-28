@@ -407,6 +407,9 @@ Usage:
   forge-delegate stats                        Show detailed usage statistics
   forge-delegate watch [job_id]               Follow a delegation's reasoning and tool calls live
                                               (no id: follow the newest run, switching to new ones)
+  forge-delegate wait <job_id> [minutes]      Block until a background job ends (default 60 min), print one
+                                              line and exit: 0 ended, 2 still running, 1 unknown job. Run it
+                                              as a background shell command so the calling agent is notified
 
 Automatic updates (launcher installs) are on by default. Disable with:
   FORGE_AUTO_UPDATE=0
@@ -425,6 +428,7 @@ else if (cmd === "config") configCmd(process.argv.slice(3));
 else if (cmd === "status") await status();
 else if (cmd === "stats") stats();
 else if (cmd === "watch") watch(process.argv[3]);
+else if (cmd === "wait") await waitJob(process.argv[3], Number(process.argv[4] ?? 60));
 else help();
 
 // Follow a run's raw event log and print it readably. Without an id, keep
@@ -500,4 +504,36 @@ function watch(id) {
   };
   tick();
   setInterval(tick, 400);
+}
+
+// Block until a background job's process has ended, then print one short line. Meant to be started as a
+// background shell command by the calling agent, so its harness notifies it when the job is done (no polling
+// of check_delegation, none of the run's text in the caller's context).
+async function waitJob(id, minutes) {
+  const meta = id ? join(RUNS_DIR, `${id}.json`) : null;
+  if (!meta || !existsSync(meta)) {
+    console.log(`unknown job ${id ?? "(none given)"} in ${RUNS_DIR}`);
+    process.exit(1);
+  }
+  const m = JSON.parse(readFileSync(meta, "utf8"));
+  const alive = () => {
+    try {
+      process.kill(m.pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const limit = Number.isFinite(minutes) && minutes > 0 ? minutes : 60;
+  const end = Date.now() + limit * 60_000;
+  while (alive()) {
+    if (Date.now() >= end) {
+      console.log(`${id}: still running after ${limit} min (check_delegation for its state)`);
+      process.exit(2);
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  const secs = Math.round((Date.now() - m.started) / 1000);
+  console.log(`${id}: ended after ${secs}s (${m.model}); read it with check_delegation`);
+  process.exit(0);
 }

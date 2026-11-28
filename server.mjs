@@ -28,6 +28,8 @@ import {
   resolveConfig,
   installKind,
   VERSION,
+  gitSnapshot,
+  changedSince,
 } from "./lib.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -107,13 +109,13 @@ const server = new McpServer(
 );
 
 // Uniform wrapper: times the call, records usage, converts errors to tool errors.
-// fn returns the result text, or { text, tokens, cost } when it knows the usage.
+// fn returns the result text, or { text, tokens, cost, fresh, cached } when it knows the usage.
 async function withUsage(tool, model, fn) {
   const started = Date.now();
   try {
     const r = await fn();
-    const { text, tokens, cost } = typeof r === "string" ? { text: r } : r;
-    logUsage({ tool, model, ms: Date.now() - started, ok: true, tokens, cost });
+    const { text, tokens, cost, fresh, cached } = typeof r === "string" ? { text: r } : r;
+    logUsage({ tool, model, ms: Date.now() - started, ok: true, tokens, cost, fresh, cached });
     return { content: [{ type: "text", text }] };
   } catch (e) {
     logUsage({ tool, model, ms: Date.now() - started, ok: false });
@@ -121,15 +123,19 @@ async function withUsage(tool, model, fn) {
   }
 }
 
-function usageParts(tokens, cost) {
+function usageParts(tokens, cost, fresh, cached) {
   const parts = [];
-  if (tokens) parts.push(`~${tokens.toLocaleString("en-US")} tokens used`);
+  if (fresh != null && cached != null) {
+    parts.push(`~${fresh.toLocaleString("en-US")} new tokens (+${cached.toLocaleString("en-US")} cached)`);
+  } else if (tokens) {
+    parts.push(`~${tokens.toLocaleString("en-US")} tokens used`);
+  }
   if (cost) parts.push(`$${cost.toFixed(4)}`);
   return parts;
 }
 
-function sessionFooter(sessionId, tokens, cost) {
-  return "\n" + [...usageParts(tokens, cost), `session: ${sessionId}`].join(" · ");
+function sessionFooter(sessionId, tokens, cost, fresh, cached) {
+  return "\n" + [...usageParts(tokens, cost, fresh, cached), `session: ${sessionId}`].join(" · ");
 }
 
 async function startBackgroundJob(model, task, opts = {}) {
@@ -160,9 +166,11 @@ async function startBackgroundJob(model, task, opts = {}) {
       } catch {}
     }, opts.timeoutMs).unref();
   }
+  const meta = { id, pid: child.pid, model, directory: cwd, started, deadline, logPath };
+  if (opts.beforeSnap) meta.beforeSnap = opts.beforeSnap;
   writeFileSync(
     join(RUNS_DIR, `${id}.json`),
-    JSON.stringify({ id, pid: child.pid, model, directory: cwd, started, deadline, logPath })
+    JSON.stringify(meta)
   );
   return id;
 }
@@ -281,18 +289,24 @@ server.tool(
     agent: z.string().optional().describe("opencode agent to use (defaults to config defaultAgent)"),
     autoApprove: z.boolean().optional().describe("Let the agent edit files and run commands without asking (defaults to config autoApprove, true). When false nobody is there to approve, so actions that need approval can stall or be refused"),
     profile: z.string().optional().describe("Named preset from config profiles (see get_delegate_config) that sets model, agent, variant, directory and autoApprove together"),
+    verbose: z.boolean().optional().describe("Return the agent's whole text (all interim messages) instead of only its final message"),
   },
-  async ({ model, task, files, background, continue_session, directory, agent, autoApprove, profile }, extra) => {
+  async ({ model, task, files, background, continue_session, directory, agent, autoApprove, profile, verbose }, extra) => {
     const r = resolveConfig({ model, directory, agent, autoApprove, profile });
     if (!r.model) return { content: [{ type: "text", text: "ERROR: no model specified and no defaultModel configured. Call set_delegate_config or pass model." }], isError: true };
     if (background) {
       return withUsage("delegate", r.model, async () => {
-        const id = await startBackgroundJob(r.model, task, {
+        // Take git snapshot before starting
+        const beforeSnap = gitSnapshot(r.directory ?? process.cwd());
+        const beforeSnapObj = {};
+        for (const [k, v] of beforeSnap) beforeSnapObj[k] = Array.from(v);
+        const id = await startBackgroundJob(r.model, r.reportStyle ? `${task}\n\n${r.reportStyle}` : task, {
           sessionId: continue_session,
           directory: r.directory,
           agent: r.agent,
           autoApprove: r.autoApprove,
           timeoutMs: r.timeoutMs,
+          beforeSnap: beforeSnapObj,
         });
         return `Started background job ${id}. Poll with check_delegation(id: "${id}").`;
       });
@@ -323,19 +337,24 @@ server.tool(
         if (ev.type === "reasoning") thought = "";
         send(message);
       };
+      // Take git snapshot before running
+      const runDir = r.directory ?? process.cwd();
+      const beforeSnap = gitSnapshot(runDir);
       const runOpts = {
         onEvent,
         files,
         sessionId: continue_session,
-        directory: r.directory,
+        directory: runDir,
         agent: r.agent,
         autoApprove: r.autoApprove,
         timeoutMs: r.timeoutMs,
       };
+      // Append reportStyle to task if set
+      const fullTask = r.reportStyle ? `${task}\n\n${r.reportStyle}` : task;
       let res;
       let note = "";
       try {
-        res = await opencodeRun(r.model, task, runOpts);
+        res = await opencodeRun(r.model, fullTask, runOpts);
       } catch (e) {
         // A model Claude pinned has only its own routes; when they are limited or
         // gone, fall back once to the gateway's router, continuing the same
@@ -345,16 +364,25 @@ server.tool(
         // The error already starts with the model name ("X is rate-limited ...").
         const why = e.message.split(" Pick another")[0].replace(`${r.model} `, "").replace(/^(failed: |is )/, "").replace(/\.$/, "");
         note = `[${r.model}: ${why}; retried with ${FALLBACK_MODEL}]\n\n`;
-        res = await opencodeRun(FALLBACK_MODEL, e.sessionId ? "Continue the task." : task, {
+        res = await opencodeRun(FALLBACK_MODEL, e.sessionId ? "Continue the task." : fullTask, {
           ...runOpts,
           sessionId: e.sessionId ?? continue_session,
           logPath: e.logPath,
         });
       }
+      // Take git snapshot after running
+      const afterSnap = gitSnapshot(runDir);
+      const changed = changedSince(beforeSnap, afterSnap);
+      const changedBlock = changed.length
+        ? `\n\nChanged files (git, measured by the server):\n${changed.join("\n")}`
+        : "\n\nChanged files (git, measured by the server): none";
+      const resultText = verbose ? res.text : (res.final || res.text);
       return {
-        text: `${note}${res.text || "(no summary — agent may have only edited files)"}${sessionFooter(res.sessionId, res.tokens, res.cost)} — pass session id as continue_session to follow up`,
+        text: `${note}${resultText || "(no summary — agent may have only edited files)"}${changedBlock}${sessionFooter(res.sessionId, res.tokens, res.cost, res.fresh, res.cached)} — pass session id as continue_session to follow up`,
         tokens: res.tokens,
         cost: res.cost,
+        fresh: res.fresh,
+        cached: res.cached,
       };
     });
   }
@@ -362,9 +390,9 @@ server.tool(
 
 server.tool(
   "check_delegation",
-  "Check a delegation started with background:true. Returns RUNNING, DONE or TIMED OUT, the elapsed time, the session id, and the last 8,000 characters of the agent's output. Each poll costs context, so wait between polls instead of checking in a tight loop. Call with no id to list all jobs.",
-  { id: z.string().optional().describe("Job id returned by delegate with background:true. Omit to list all jobs") },
-  async ({ id }) =>
+  "Check a delegation started with background:true. Returns RUNNING, DONE or TIMED OUT, the elapsed time, the session id, and the agent's output. Each poll costs context, so wait between polls instead of checking in a tight loop. Call with no id to list all jobs.",
+  { id: z.string().optional().describe("Job id returned by delegate with background:true. Omit to list all jobs"), verbose: z.boolean().optional().describe("Return full output instead of only final message and last 3 activity lines") },
+  async ({ id, verbose }) =>
     withUsage("check_delegation", id ?? "-", async () => {
       if (!existsSync(RUNS_DIR)) return "no jobs yet";
       if (!id) {
@@ -385,23 +413,42 @@ server.tool(
       const log = existsSync(meta.logPath) ? readFileSync(meta.logPath, "utf8") : "";
       const parsed = parseEvents(log);
       const trail = activityTrail(log);
-      const tail =
-        (trail.length ? `Recent activity:\n${trail.join("\n")}\n\n` : "") +
-        (parsed.text || "(agent still thinking, no text output yet)");
+      const statusLine = `[${running ? "RUNNING" : (meta.deadline && Date.now() > meta.deadline ? "TIMED OUT" : "DONE")}] ${id} (${meta.model}, ${Math.round((Date.now() - meta.started) / 1000)}s)`;
+
+      if (running && !verbose) {
+        // RUNNING and not verbose: status line + last 3 activityTrail lines only
+        const recent = trail.slice(-3).join("\n");
+        return `${statusLine}\n\n${recent || "(no activity yet)"}`;
+      }
+
+      // DONE, TIMED OUT, or verbose: full output with changed files
       const parts = parsed.sessionId ? [`session: ${parsed.sessionId}`] : [];
       if (!running && parsed.sessionId) {
-        const u = (await sessionUsage(parsed.sessionId, meta.started)) ?? { tokens: parsed.tokens, cost: null };
-        parts.unshift(...usageParts(u.tokens, u.cost));
+        const u = (await sessionUsage(parsed.sessionId, meta.started)) ?? { tokens: parsed.tokens, cost: null, fresh: parsed.fresh, cached: parsed.cached };
+        parts.unshift(...usageParts(u.tokens, u.cost, u.fresh, u.cached));
         // The job's delegate call was logged when it started; this adds its usage once.
         if (!meta.usageLogged) {
-          logUsage({ tool: "delegate", model: meta.model, tokens: u.tokens, cost: u.cost, usageOnly: true });
+          logUsage({ tool: "delegate", model: meta.model, tokens: u.tokens, cost: u.cost, fresh: u.fresh, cached: u.cached, usageOnly: true });
           writeFileSync(metaPath, JSON.stringify({ ...meta, usageLogged: true }));
         }
       }
       const footer = parts.map((p) => ` · ${p}`).join("");
-      let status = running ? "RUNNING" : "DONE";
-      if (meta.deadline && Date.now() > meta.deadline) status = "TIMED OUT";
-      return `[${status}] ${id} (${meta.model}, ${Math.round((Date.now() - meta.started) / 1000)}s)${footer}\n\n${tail.slice(-8000)}`;
+
+      // Compute changed files from stored beforeSnap
+      let changedBlock = "\n\nChanged files (git, measured by the server): none";
+      if (meta.beforeSnap) {
+        const beforeSnap = new Map();
+        for (const [k, v] of Object.entries(meta.beforeSnap)) beforeSnap.set(k, new Set(v));
+        const afterSnap = gitSnapshot(meta.directory ?? process.cwd());
+        const changed = changedSince(beforeSnap, afterSnap);
+        if (changed.length) {
+          changedBlock = `\n\nChanged files (git, measured by the server):\n${changed.join("\n")}`;
+        }
+      }
+
+      const output = verbose ? parsed.text : (parsed.final || parsed.text);
+      const tail = verbose ? output.slice(-8000) : output;
+      return `${statusLine}${footer}\n\n${tail}${changedBlock}`;
     })
 );
 
@@ -428,7 +475,7 @@ server.tool(
 
 server.tool(
   "set_delegate_config",
-  "Change forge-delegate configuration at runtime — no reinstall. Only change settings when the user asks; never raise defaultModel to a premium tier on your own. Pass any subset of {defaultModel, defaultAgent, defaultVariant, autoApprove, timeoutMs, defaultDirectory, profiles}. Set a field to null to clear it. To edit a profile, pass the whole profiles object (e.g. profiles: {tests: {model: \"...\"}}); set a profile to null to delete it. Only provided keys change; others are preserved.",
+  "Change forge-delegate configuration at runtime — no reinstall. Only change settings when the user asks; never raise defaultModel to a premium tier on your own. Pass any subset of {defaultModel, defaultAgent, defaultVariant, autoApprove, timeoutMs, defaultDirectory, profiles, reportStyle}. Set a field to null or empty string to clear it. To edit a profile, pass the whole profiles object (e.g. profiles: {tests: {model: \"...\"}}); set a profile to null to delete it. Only provided keys change; others are preserved.",
   {
     defaultModel: z.string().nullable().optional().describe("provider/model used when a call omits model"),
     defaultAgent: z.string().nullable().optional().describe("opencode agent used when a call omits agent"),
@@ -437,12 +484,13 @@ server.tool(
     timeoutMs: z.number().optional().describe("Per-delegation timeout in milliseconds (default 900000, 15 minutes)"),
     defaultDirectory: z.string().nullable().optional().describe("Absolute project path used when a call omits directory"),
     profiles: z.record(z.any()).optional().describe("The whole profiles object: { name: { model, agent, variant, autoApprove, directory } }. A profile set to null is deleted"),
+    reportStyle: z.string().nullable().optional().describe("Final report style appended to task; null or empty string = off"),
   },
   async (patch) => {
     try {
       saveConfig(patch);
       const cfg = loadConfig();
-      return { content: [{ type: "text", text: `Updated. defaultModel=${cfg.defaultModel ?? "(unset)"}, autoApprove=${cfg.autoApprove}, defaultDirectory=${cfg.defaultDirectory ?? "(unset)"}, profiles=${Object.keys(cfg.profiles).join(",") || "none"}` }] };
+      return { content: [{ type: "text", text: `Updated. defaultModel=${cfg.defaultModel ?? "(unset)"}, autoApprove=${cfg.autoApprove}, defaultDirectory=${cfg.defaultDirectory ?? "(unset)"}, profiles=${Object.keys(cfg.profiles).join(",") || "none"}, reportStyle=${cfg.reportStyle ? "set" : "off"}` }] };
     } catch (e) {
       return { content: [{ type: "text", text: `ERROR: ${e.message}` }], isError: true };
     }

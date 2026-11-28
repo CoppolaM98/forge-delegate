@@ -15,7 +15,7 @@
   "scripts": {
     "setup": "node cli.mjs setup",
     "start": "node cli.mjs serve",
-    "prepublishOnly": "node --check launcher.mjs && node --check cli.mjs && node --check server.mjs && node --check lib.mjs && node test-handshake.mjs"
+    "prepublishOnly": "node --check launcher.mjs && node --check cli.mjs && node --check server.mjs && node --check lib.mjs && node test-handshake.mjs && node --test test-lib.mjs"
   },
   "files": [
     "launcher.mjs",

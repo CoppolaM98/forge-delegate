@@ -186,6 +186,17 @@ its cost. `forge-delegate stats` totals both per model.
 
 Full guide: [docs/DELEGATION.md](docs/DELEGATION.md)
 
+## Results for the caller (fork)
+
+This fork changes what the calling model receives back from `delegate` and `check_delegation`:
+
+- **Final-only results by default.** `parseEvents` now extracts `final`: the text after the last `tool_use` event (joined with `\n`, trimmed). If there is no `tool_use`, `final` equals the whole text. The `delegate` tool returns `final` by default, keeping the calling agent's context small.
+- **`verbose` option.** Pass `verbose: true` to `delegate` or `check_delegation` to get the agent's entire text (all interim messages) instead of only the final message.
+- **Server-measured changed files.** Both inline and background delegations take a `git status --porcelain` snapshot before and after the run (up to depth 3, skipping `node_modules` and dot-folders). The result includes a `Changed files (git, measured by the server):` block listing only the lines that appeared after the run started. For background jobs, `check_delegation` computes the diff from the stored before-snapshot.
+- **`reportStyle`.** `defaultConfig` includes a default `reportStyle` string appended to the task sent to the agent. Override per-call via `profile`/`config` or set to `null`/`""` to disable. Configured via `set_delegate_config`.
+- **Brief `check_delegation`.** While a job is RUNNING and `verbose` is not set, it returns only the status line plus the last 3 activity trail lines (no agent text). When DONE/TIMED OUT (or `verbose:true`), it returns the final message (or full text if verbose) plus the changed-files block. The 8000-char cap only applies in verbose mode.
+- **New/cached tokens.** Token usage now splits into `fresh` (input+output+reasoning) and `cached` (cache.read+cache.write). The footer shows `~N new tokens (+M cached)` when both are known; otherwise the old wording. `withUsage`/`logUsage` log the total as before plus the fresh/cached fields.
+
 ### The `delegate-work` skill
 
 Setup also installs the skill for Claude Code (`~/.claude/skills/delegate-work/`, or
@@ -217,6 +228,7 @@ reinstalling. Four ways:
 | `timeoutMs` | per-delegation timeout | `900000` (env `FORGE_OPENCODE_TIMEOUT`) |
 | `defaultDirectory` | default working directory for delegations | unset (server cwd) |
 | `profiles` | named presets `{ name: { model, agent, variant, autoApprove, directory } }` | `{}` |
+| `reportStyle` | final report style appended to task; null/empty = off | (see above) |
 
 Every delegation tool also accepts per-call `model`, `directory`, `agent`, `autoApprove`, and
 `profile` overrides. Per-call values beat profile values beat config defaults.
