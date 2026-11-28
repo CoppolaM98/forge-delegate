@@ -342,7 +342,9 @@ server.tool(
         // session so work already done is not repeated.
         const pinned = r.model.startsWith("freellmapi/") && r.model !== FALLBACK_MODEL;
         if (!pinned || !e.isProviderFailure) throw e;
-        note = `[${r.model} failed (${e.message.split(" Pick another")[0]}); retried with ${FALLBACK_MODEL}]\n\n`;
+        // The error already starts with the model name ("X is rate-limited ...").
+        const why = e.message.split(" Pick another")[0].replace(`${r.model} `, "").replace(/^(failed: |is )/, "").replace(/\.$/, "");
+        note = `[${r.model}: ${why}; retried with ${FALLBACK_MODEL}]\n\n`;
         res = await opencodeRun(FALLBACK_MODEL, e.sessionId ? "Continue the task." : task, {
           ...runOpts,
           sessionId: e.sessionId ?? continue_session,

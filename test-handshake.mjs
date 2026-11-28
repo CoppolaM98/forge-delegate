@@ -57,10 +57,10 @@ await send("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clie
 await send("notifications/initialized", {});
 const list = await send("tools/list", {});
 tools.push(...(list.result?.tools ?? []));
-if (tools.length === 6) ok(`${tools.length} tools listed`);
-else fail(`expected 6 tools, got ${tools.length}: ${tools.map((t) => t.name).join(",")}`);
+if (tools.length === 7) ok(`${tools.length} tools listed`);
+else fail(`expected 7 tools, got ${tools.length}: ${tools.map((t) => t.name).join(",")}`);
 
-const expected = ["list_models", "ask_model", "delegate", "check_delegation", "get_delegate_config", "set_delegate_config"];
+const expected = ["list_models", "model_status", "ask_model", "delegate", "check_delegation", "get_delegate_config", "set_delegate_config"];
 for (const name of expected) {
   if (!tools.find((t) => t.name === name)) fail(`missing tool: ${name}`);
 }
@@ -87,6 +87,15 @@ for (const [name, args] of calls) {
       else fail("get_delegate_config missing install mode");
     }
   }
+}
+
+// model_status needs a FreeLLMAPI gateway, which a test machine may not run:
+// an error result is fine there, but it must be a well-formed text result.
+{
+  const r = await send("tools/call", { name: "model_status", arguments: {} });
+  if (r.error) fail(`model_status: ${r.error.message.slice(0, 80)}`);
+  else if (!r.result?.content?.[0]?.text) fail("model_status: no text content in result");
+  else ok(`model_status${r.result.isError ? " (no gateway here: error result, well-formed)" : ""}`);
 }
 
 // The CLI must be able to state its own version.

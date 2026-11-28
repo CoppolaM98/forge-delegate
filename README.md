@@ -5,6 +5,21 @@ to other AI models, so your main agent's context stays small. The high-volume ty
 another model's context, usually a cheaper or free one, and only a summary comes back. Full agentic
 delegation via [opencode](https://opencode.ai) for real work; direct API calls for second opinions.
 
+> **This fork** (of [MuhamadBarzani/forge-delegate](https://github.com/MuhamadBarzani/forge-delegate)) adds:
+>
+> - **Live reasoning.** Inline delegations run against a private `opencode serve` (its own
+>   generated password) and stream the agent's reasoning token by token, plus its tool calls, as
+>   MCP progress messages and into `~/.forge-delegate/runs/*.log`. `forge-delegate watch [job_id]`
+>   follows a run in a terminal. `FORGE_LIVE=0` turns it off.
+> - **`model_status`.** For a [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) gateway
+>   configured in `opencode.json`, it reports ready vs exhausted models, provider health and
+>   remaining quota, so the calling agent can pick `freellmapi/<id>` knowingly.
+> - **Fail fast and fall back.** A run stuck on a long or repeated rate-limit retry, or failing at
+>   the provider, stops with the reason instead of hanging or returning an empty result. A pinned
+>   `freellmapi/*` model that fails falls back once to `freellmapi/auto` in the same session.
+> - **Fixes:** inline delegations honour `continue_session`, and `check_delegation` shows a
+>   recent-activity trail.
+
 Your main agent (the expensive one) keeps architecture, critical logic, and hard decisions.
 The cheap model grinds through the high-volume, low-risk work (boilerplate, repetitive edits,
 tests, lint/type fixes) and reports back.

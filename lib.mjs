@@ -511,15 +511,19 @@ export async function opencodeRun(model, prompt, opts = {}) {
         }
         if (!unsubscribe && live && ev.sessionID) unsubscribe = live.subscribe(ev.sessionID, emit);
         emit(ev);
-        // A rate-limit retry scheduled minutes away would leave the call hanging
-        // silently: fail now, with the reason, so the caller can pick another model.
-        if (ev.type === "retry" && ev.nextRetryAt && ev.nextRetryAt - Date.now() > 60_000) {
+        // A retry scheduled minutes away, or a third retry (a non-transient error
+        // retried at short intervals), would leave the call hanging: fail now,
+        // with the reason, so the caller can pick another model.
+        const waitMs = ev.nextRetryAt ? ev.nextRetryAt - Date.now() : 0;
+        if (ev.type === "retry" && (waitMs > 60_000 || (ev.attempt ?? 0) >= 3)) {
           clearTimeout(timer);
           failing = true;
           child.kill("SIGKILL");
-          const why = String(ev.error?.message ?? "rate limited").split(". Add more")[0];
+          let why = String(ev.error?.message ?? "rate limited").split(". Add ")[0];
+          if (why.length > 160) why = why.slice(0, 159) + "…";
+          const when = waitMs > 60_000 ? `next retry in ${Math.round(waitMs / 60000)} min` : `retry ${ev.attempt}`;
           const err = new Error(
-            `${model} is rate-limited (${why}; next retry in ${Math.round((ev.nextRetryAt - Date.now()) / 60000)} min). ` +
+            `${model} is unavailable (${why}; ${when}). ` +
               "Pick another ready model with model_status, or use freellmapi/auto. Any files the agent already changed stay changed."
           );
           err.isProviderFailure = true;
